@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mirror Wardens — The Enemy Learns Your Pattern</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0e1a;overflow:hidden}
+  #game{display:block;margin:0 auto;width:100vw;height:100vh;object-fit:contain;background:#0b0e1a;cursor:pointer}
+  #status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="Mirror Wardens turn based tactics game. The enemy learns your pattern."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+"use strict";
+// MIRROR WARDENS — Musuh Belajar Polamu.
+// A turn-based tactics game whose enemy studies YOU: attack direction,
+// focus-fire, favourite opener, clustering and healing are recorded in a
+// visible Pattern Ledger. Enemies raise shields against your favourite
+// angle, hunt your favourite hero and spread out against your area spells.
+// Feint a habit, then break it: attacking from your least-used direction
+// triggers PATTERN BREAK for +60% damage. Two maps, pattern carries over.
+const cv=document.getElementById('game'),ctx=cv.getContext('2d');
+const W=1280,H=720,COLS=9,ROWS=7,TILE=76,BX=28,BY=118;
+const params=new URLSearchParams(location.search);
+const SHOT=params.get('shot')||'';
+let seed=Number(params.get('seed')||7);
+function rnd(){seed=(seed*1103515245+12345)%2147483648;return seed/2147483648;}
+function irnd(a,b){return a+Math.floor(rnd()*(b-a+1));}
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+const key=(x,y)=>x+','+y;
+
+// ---------- audio: tiny synth, no assets ----------
+let AC=null;
+function beep(f,d,type,g){try{AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+  const o=AC.createOscillator(),gn=AC.createGain();o.type=type||'sine';o.frequency.value=f;
+  gn.gain.setValueAtTime(g||0.05,AC.currentTime);gn.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+(d||0.12));
+  o.connect(gn);gn.connect(AC.destination);o.start();o.stop(AC.currentTime+(d||0.12));}catch(e){}}
+const sfx={move:()=>beep(320,0.07,'triangle'),hit:()=>beep(140,0.16,'sawtooth',0.07),
+  heal:()=>{beep(660,0.14,'sine');setTimeout(()=>beep(880,0.16,'sine'),90);},
+  brk:()=>{beep(523,0.12,'square',0.05);setTimeout(()=>beep(784,0.14,'square',0.05),90);setTimeout(()=>beep(1046,0.22,'square',0.05),180);},
+  hurt:()=>beep(95,0.2,'sawtooth',0.08),win:()=>{[523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,0.25,'triangle',0.07),i*140));}};
+
+// ---------- maps & units ----------
+const MAPS=[
+ {name:'MAP 1 — THE WATCHING FIELD',terrain:[
+  '.........',
+  '.FF...FF.',
+  '.F..R..F.',
+  '...R.R...',
+  '.F..R..F.',
+  '.FF...FF.',
+  '.........']},
+ {name:'MAP 2 — THE MIRROR COURT',terrain:[
+  '..F...F..',
+  '.R..W..R.',
+  '....W....',
+  '.FF.W.FF.',
+  '....W....',
+  '.R..W..R.',
+  '..F...F..']}];
+const HERO_DEFS=[
+ {id:'warden',name:'Bram the Warden',short:'WARDEN',icon:'🛡',hp:34,move:3,range:1,dmg:9,color:'#4da3ff',ability:'Shield Slam: stun adjacent foe',cd:3},
+ {id:'archer',name:'Sella the Archer',short:'ARCHER',icon:'🏹',hp:22,move:3,range:3,dmg:7,color:'#7ee08a',ability:'Piercing Shot: range 4, ignores shield',cd:3},
+ {id:'pyre',name:'Odo the Pyre',short:'PYRE',icon:'🔥',hp:20,move:2,range:2,dmg:8,color:'#ffb04d',ability:'Ember Nova: hits all adjacent foes',cd:4},
+ {id:'mender',name:'Ilsa the Mender',short:'MENDER',icon:'✚',hp:24,move:3,range:2,dmg:5,color:'#ff8ac2',ability:'Mend: heal an ally for 12',cd:2}];
+const FOE_DEFS=[
+ {id:'mirror',name:'Mirror Knight',short:'MIRROR',icon:'🪞',hp:26,move:3,range:1,dmg:7,color:'#c792ff'},
+ {id:'stalker',name:'Pattern Stalker',short:'STALKER',icon:'👁',hp:18,move:4,range:1,dmg:8,color:'#ff6b6b'},
+ {id:'hexer',name:'Habit Hexer',short:'HEXER',icon:'🔮',hp:16,move:2,range:3,dmg:6,color:'#b388ff'},
+ {id:'bulwark',name:'Ledger Bulwark',short:'BULWARK',icon:'🧱',hp:36,move:2,range:1,dmg:6,color:'#9aa7ff'},
+ {id:'wraith',name:'Echo Wraith',short:'WRAITH',icon:'👻',hp:15,move:4,range:2,dmg:7,color:'#8be9fd'}];
+
+let G=null;
+function mkUnit(def,side,x,y){return Object.assign({},def,{side,x,y,maxhp:def.hp,acted:false,moved:false,stun:0,cdLeft:0,flash:0,shieldDir:null});}
+function newGame(mapIdx,keepPattern){
+  const terrain=MAPS[mapIdx].terrain;
+  const heroes=[mkUnit(HERO_DEFS[0],'hero',1,3),mkUnit(HERO_DEFS[1],'hero',0,1),
+                mkUnit(HERO_DEFS[2],'hero',0,5),mkUnit(HERO_DEFS[3],'hero',1,5)];
+  const foes=mapIdx===0
+    ?[mkUnit(FOE_DEFS[0],'foe',7,3),mkUnit(FOE_DEFS[1],'foe',8,1),mkUnit(FOE_DEFS[2],'foe',8,5),
+      mkUnit(FOE_DEFS[3],'foe',6,3),mkUnit(FOE_DEFS[4],'foe',7,0)]
+    :[mkUnit(FOE_DEFS[0],'foe',7,2),mkUnit(FOE_DEFS[0],'foe',7,4),mkUnit(FOE_DEFS[1],'foe',8,3),
+      mkUnit(FOE_DEFS[2],'foe',8,0),mkUnit(FOE_DEFS[3],'foe',6,3),mkUnit(FOE_DEFS[4],'foe',8,6)];
+  const pattern=keepPattern||{dir:{N:0,S:0,E:0,W:0},attacks:0,focus:0,lastTarget:null,opener:{},
+    heals:0,aoe:0,cluster:0,roundsSeen:0,breaks:0};
+  G={map:mapIdx,terrain,heroes,foes,round:1,phase:'player',sel:null,ability:false,
+     pattern,log:[],banner:null,floaters:[],over:null,score:keepPattern?G.score:0,
+     started:Date.now(),hover:null,msg:'Select a hero. Blue tiles = move, red ring = attack range.'};
+  log(mapIdx===0?'The Mirror Wardens are watching how you fight.':'They remember everything from Map 1…');
+  updateShields();return G;
+}
+function log(s){G.log.unshift(s);G.log=G.log.slice(0,5);}
+function alive(list){return list.filter(u=>u.hp>0);}
+function unitAt(x,y){return alive(G.heroes.concat(G.foes)).find(u=>u.x===x&&u.y===y)||null;}
+function terrainAt(x,y){if(x<0||y<0||x>=COLS||y>=ROWS)return '#';return G.terrain[y][x];}
+function passable(x,y,self){const t=terrainAt(x,y);if(t==='#'||t==='W'||t==='R')return false;
+  const u=unitAt(x,y);return !u||u===self;}
+function reachable(u){
+  const seen=new Map([[key(u.x,u.y),0]]),q=[[u.x,u.y,0]],out=[];
+  while(q.length){const[x,y,d]=q.shift();if(d>=u.move)continue;
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy,k=key(nx,ny);
+      if(seen.has(k)||!passable(nx,ny,u))continue;seen.set(k,d+1);q.push([nx,ny,d+1]);out.push({x:nx,y:ny});}}
+  return out;
+}
+function dirOf(from,to){const dx=from.x-to.x,dy=from.y-to.y;
+  if(Math.abs(dx)>=Math.abs(dy))return dx>0?'E':'W';return dy>0?'S':'N';}
+const DIRNAME={N:'from the north',S:'from the south',E:'from the east',W:'from the west'};
+function dominantDir(){const d=G.pattern.dir;let best='W',bv=-1;
+  for(const k of['N','S','E','W'])if(d[k]>bv){bv=d[k];best=k;}return{dir:best,count:bv};}
+function dirShare(dir){return G.pattern.attacks?G.pattern.dir[dir]/G.pattern.attacks:0;}
+function favouriteHero(){const o=G.pattern.opener;let best=null,bv=0;
+  for(const h of G.heroes)if((o[h.id]||0)>bv){bv=o[h.id];best=h;}return bv>=2?best:null;}
+function updateShields(){
+  const dom=dominantDir();
+  for(const f of alive(G.foes))f.shieldDir=(G.pattern.attacks>=3&&dirShare(dom.dir)>=0.4)?dom.dir:null;
+}
+function adaptations(){
+  const p=G.pattern,out=[],dom=dominantDir();
+  if(p.attacks>=3&&dirShare(dom.dir)>=0.4)out.push('🪞 Shield raised '+DIRNAME[dom.dir]+' — your favourite angle deals −40%');
+  const fav=favouriteHero();
+  if(fav)out.push('👁 Stalkers hunt '+fav.name.split(' ')[0]+' — your usual opener');
+  if(p.aoe>=2)out.push('↔ Foes spread out — Ember Nova taught them spacing');
+  if(p.heals>=2)out.push('✚ Anti-mend hex — healing is halved while a Hexer lives');
+  if(p.focus>=3)out.push('🎯 Focus-fire read — your repeated target gains +3 armour');
+  if(!out.length)out.push('…still learning. Every move you make is recorded.');
+  return out;
+}
+
+// ---------- combat ----------
+function floater(x,y,text,color){G.floaters.push({x,y,text,color,t:Date.now()});}
+function damage(target,amount,src,opts){
+  opts=opts||{};let dmg=amount,notes=[];
+  if(target.side==='foe'&&src){
+    const dir=dirOf(src,target),share=dirShare(dir);
+    if(G.pattern.attacks>=4&&share<=0.15&&!opts.noBreak){
+      dmg=Math.round(dmg*1.6);G.pattern.breaks++;notes.push('PATTERN BREAK +60%');
+      G.banner={text:'💥 PATTERN BREAK!',sub:'You attacked '+DIRNAME[dir]+' — the angle they never learned. +60% damage.',until:Date.now()+2600};
+      sfx.brk();
+    }else if(target.shieldDir===dir&&!opts.pierce){dmg=Math.round(dmg*0.6);notes.push('shielded angle −40%');}
+    if(G.pattern.focus>=3&&G.pattern.lastTarget===target.id){dmg=Math.max(1,dmg-3);notes.push('focus armour −3');}
+  }
+  if(terrainAt(target.x,target.y)==='F'){dmg=Math.max(1,dmg-2);notes.push('forest cover −2');}
+  target.hp-=dmg;target.flash=Date.now();
+  floater(target.x,target.y,'-'+dmg+(notes.length?' '+notes[0]:''),target.side==='foe'?'#ffd166':'#ff6b6b');
+  log((src?src.short:'?')+' hits '+target.short+' for '+dmg+(notes.length?' ('+notes.join(', ')+')':'')+'.');
+  if(target.hp<=0){target.hp=0;log('☠ '+target.name+' falls.');if(target.side==='foe')G.score+=100;}
+  return dmg;
+}
+function recordAttack(hero,target){
+  const p=G.pattern,dir=dirOf(hero,target);
+  p.dir[dir]++;p.attacks++;
+  if(p.lastTarget===target.id)p.focus++;else p.focus=0;
+  p.lastTarget=target.id;
+  const near=alive(G.heroes).filter(h=>h!==hero&&dist(h,hero)<=1).length;
+  if(near>=2)p.cluster++;
+  updateShields();
+}
+function heroAttack(hero,target,ability){
+  if(ability&&hero.id==='mender'){ // heal ally instead
+    let amt=12;const hexerAlive=alive(G.foes).some(f=>f.id==='hexer');
+    if(G.pattern.heals>=2&&hexerAlive){amt=6;log('Anti-mend hex halves the healing!');}
+    target.hp=Math.min(target.maxhp,target.hp+amt);G.pattern.heals++;
+    floater(target.x,target.y,'+'+amt+' HP','#7ee08a');sfx.heal();log('Ilsa mends '+target.short+' for '+amt+'.');
+  }else if(ability&&hero.id==='pyre'){
+    G.pattern.aoe++;recordAttack(hero,target);
+    const victims=alive(G.foes).filter(f=>dist(f,hero)<=1);
+    victims.forEach(f=>damage(f,hero.dmg+2,hero,{noBreak:f!==target}));
+    G.banner={text:'🔥 EMBER NOVA',sub:victims.length+' foes caught. They will spread out next round…',until:Date.now()+2000};
+    sfx.hit();
+  }else if(ability&&hero.id==='warden'){
+    recordAttack(hero,target);damage(target,hero.dmg,hero,{});target.stun=1;
+    floater(target.x,target.y,'STUNNED','#8be9fd');log('Shield Slam stuns '+target.short+' for a round.');sfx.hit();
+  }else if(ability&&hero.id==='archer'){
+    recordAttack(hero,target);damage(target,hero.dmg+2,hero,{pierce:true});sfx.hit();
+  }else{
+    recordAttack(hero,target);damage(target,hero.dmg+irnd(0,2),hero,{});sfx.hit();
+  }
+  if(ability)hero.cdLeft=hero.cd;
+  hero.acted=true;G.sel=null;G.ability=false;checkEnd();
+}
+function checkEnd(){
+  if(G.over)return;
+  if(alive(G.foes).length===0){
+    if(G.map===0){G.banner={text:'🏆 MAP 1 CLEARED',sub:'The pattern ledger carries into Map 2. They remember…',until:Date.now()+3000};
+      G.score+=250;sfx.win();setTimeout(()=>{if(!G.over)newGame(1,G.pattern);},SHOT?0:1600);}
+    else{G.over='win';G.score+=500+alive(G.heroes).length*50;sfx.win();}
+  }else if(alive(G.heroes).length===0){G.over='lose';}
+}
+// ---------- enemy turn ----------
+function enemyTurn(){
+  G.phase='enemy';G.sel=null;log('— Enemy turn: they act on what they learned —');
+  const fav=favouriteHero();
+  for(const f of alive(G.foes)){
+    if(alive(G.heroes).length===0)break;
+    if(f.stun>0){f.stun--;log(f.short+' is stunned and loses its turn.');continue;}
+    // target: favourite opener if stalker/mirror, else weakest reachable hero
+    let targets=alive(G.heroes).slice();
+    if(fav&&(f.id==='stalker'||f.id==='mirror')&&fav.hp>0)targets=[fav].concat(targets.filter(h=>h!==fav));
+    else targets.sort((a,b)=>a.hp-b.hp);
+    const target=targets[0];
+    // spread out if player loves AoE
+    const spread=G.pattern.aoe>=2;
+    let best={x:f.x,y:f.y},bestScore=1e9;
+    const spots=[{x:f.x,y:f.y}].concat(reachable(f));
+    for(const s of spots){
+      const d=Math.abs(s.x-target.x)+Math.abs(s.y-target.y);
+      let score=d*10;
+      if(spread)score+=alive(G.foes).filter(o=>o!==f&&Math.abs(o.x-s.x)+Math.abs(o.y-s.y)<=1).length*6;
+      if(terrainAt(s.x,s.y)==='F')score-=3;
+      if(score<bestScore){bestScore=score;best=s;}
+    }
+    f.x=best.x;f.y=best.y;
+    const inRange=alive(G.heroes).filter(h=>dist(f,h)<=f.range);
+    if(inRange.length){
+      const victim=(fav&&inRange.includes(fav)&&(f.id==='stalker'||f.id==='mirror'))?fav
+        :inRange.sort((a,b)=>a.hp-b.hp)[0];
+      damage(victim,f.dmg+irnd(0,2),f,{});sfx.hurt();
+    }
+  }
+  G.round++;G.pattern.roundsSeen++;
+  for(const h of G.heroes){h.acted=false;h.moved=false;if(h.cdLeft>0)h.cdLeft--;}
+  updateShields();G.phase='player';
+  G.msg='Round '+G.round+'. Check the Pattern Ledger — what have they learned?';
+  checkEnd();
+}
+function endTurn(){if(G.phase!=='player'||G.over)return;enemyTurn();}
+
+// ---------- input ----------
+function tileFromEvent(e){const r=cv.getBoundingClientRect();
+  const x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.top)*H/r.height;
+  return{px:x,py:y,tx:Math.floor((x-BX)/TILE),ty:Math.floor((y-BY)/TILE)};}
+cv.addEventListener('mousemove',e=>{const t=tileFromEvent(e);G.hover=t;});
+cv.addEventListener('click',e=>{
+  if(G.over){newGame(0,null);return;}
+  const t=tileFromEvent(e);
+  // buttons (right panel)
+  if(t.px>=756&&t.px<=980&&t.py>=648&&t.py<=696){endTurn();return;}
+  if(t.px>=996&&t.px<=1236&&t.py>=648&&t.py<=696){
+    if(G.sel&&G.sel.cdLeft===0){G.ability=!G.ability;G.msg=G.ability?'Ability armed: '+G.sel.ability:'Ability cancelled.';}
+    else G.msg='Select a hero whose ability is ready first.';
+    return;}
+  if(G.phase!=='player')return;
+  const{x,y}={x:t.tx,y:t.ty};if(x<0||y<0||x>=COLS||y>=ROWS)return;
+  const clicked=unitAt(x,y);
+  if(G.sel&&!G.sel.acted){
+    const hero=G.sel;
+    const wantRange=G.ability?(hero.id==='archer'?4:hero.id==='mender'?2:1):hero.range;
+    if(clicked&&clicked.side==='foe'&&dist(hero,clicked)<=wantRange&&!(G.ability&&hero.id==='mender')){
+      heroAttack(hero,clicked,G.ability);return;}
+    if(clicked&&clicked.side==='hero'&&G.ability&&hero.id==='mender'&&dist(hero,clicked)<=2){
+      heroAttack(hero,clicked,true);return;}
+    if(!hero.moved&&reachable(hero).some(s=>s.x===x&&s.y===y)){
+      hero.x=x;hero.y=y;hero.moved=true;sfx.move();
+      G.msg=hero.short+' moved. Now click a foe in range, use ability, or click hero again to wait.';
+      return;}
+    if(clicked===hero){hero.acted=true;G.sel=null;G.ability=false;log(hero.short+' waits.');return;}
+  }
+  if(clicked&&clicked.side==='hero'&&!clicked.acted){
+    G.sel=clicked;G.ability=false;
+    if(alive(G.heroes).every(h=>!h.acted&&!h.moved))G.pattern.opener[clicked.id]=(G.pattern.opener[clicked.id]||0)+1;
+    G.msg=clicked.name+' — move '+clicked.move+', range '+clicked.range+', dmg '+clicked.dmg+'. '+clicked.ability+(clicked.cdLeft?' (cooldown '+clicked.cdLeft+')':' [Q]');
+    beep(440,0.06,'triangle');
+  }
+});
+window.addEventListener('keydown',e=>{
+  if(e.key==='Enter'||e.key===' '){e.preventDefault();if(G.over)newGame(0,null);else endTurn();}
+  if(e.key.toLowerCase()==='q'&&G.sel&&G.sel.cdLeft===0)G.ability=!G.ability;
+  if(e.key.toLowerCase()==='r')newGame(0,null);
+  const idx=['1','2','3','4'].indexOf(e.key);
+  if(idx>=0&&G.heroes[idx]&&G.heroes[idx].hp>0&&!G.heroes[idx].acted)G.sel=G.heroes[idx];
+});
+
+// ---------- drawing ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function text(s,x,y,size,color,align,bold){ctx.fillStyle=color;ctx.font=(bold?'700 ':'')+size+'px system-ui,Segoe UI,Arial';
+  ctx.textAlign=align||'left';ctx.textBaseline='alphabetic';ctx.fillText(s,x,y);}
+function drawUnit(u){
+  const cx=BX+u.x*TILE+TILE/2,cy=BY+u.y*TILE+TILE/2;
+  const flash=Date.now()-u.flash<220;
+  ctx.save();
+  ctx.shadowColor='rgba(0,0,0,.55)';ctx.shadowBlur=8;ctx.shadowOffsetY=4;
+  ctx.fillStyle=flash?'#ffffff':u.color;ctx.beginPath();ctx.arc(cx,cy-4,27,0,7);ctx.fill();
+  ctx.shadowBlur=0;ctx.lineWidth=3;ctx.strokeStyle=u.side==='hero'?'#eaf6ff':'#2a1030';ctx.stroke();
+  ctx.font='27px system-ui';ctx.textAlign='center';ctx.fillText(u.icon,cx,cy+5);
+  if(u.shieldDir){ctx.font='17px system-ui';ctx.fillText('🪞',cx+24,cy-22);}
+  if(u.stun>0){ctx.font='16px system-ui';ctx.fillText('💫',cx-24,cy-22);}
+  if(u.acted&&u.side==='hero'){ctx.fillStyle='rgba(10,12,24,.45)';ctx.beginPath();ctx.arc(cx,cy-4,27,0,7);ctx.fill();}
+  // hp bar + label
+  ctx.fillStyle='#101426';rr(cx-30,cy+24,60,13,4);ctx.fill();
+  ctx.fillStyle=u.hp/u.maxhp>0.35?'#57d977':'#ff6b6b';
+  rr(cx-28,cy+26,56*clamp(u.hp/u.maxhp,0,1),9,3);ctx.fill();
+  text(u.hp+'/'+u.maxhp,cx,cy+35,9,'#0b0e1a','center',true);
+  text(u.short,cx,cy-36,10,u.side==='hero'?'#cfe8ff':'#ffd6ff','center',true);
+  ctx.restore();
+}
+function draw(){
+  const grad=ctx.createLinearGradient(0,0,0,H);grad.addColorStop(0,'#141a33');grad.addColorStop(1,'#0b0e1a');
+  ctx.fillStyle=grad;ctx.fillRect(0,0,W,H);
+  // decorative stars / mirror shards
+  for(let i=0;i<70;i++){const sx=(i*173)%W,sy=(i*97)%110;ctx.fillStyle='rgba(180,200,255,.35)';ctx.fillRect(sx,sy,2,2);}
+  text('🪞 MIRROR WARDENS',28,42,34,'#f4f7ff','left',true);
+  text('The enemy learns your pattern — feint a habit, then break it.',30,68,17,'#aebadd');
+  text(MAPS[G.map].name+'   ·   ROUND '+G.round+'   ·   SCORE '+G.score,30,94,15,'#ffd166','left',true);
+  text('PATTERN BREAKS: '+G.pattern.breaks,BX+COLS*TILE-6,94,15,'#7ee08a','right',true);
+  // board
+  const reach=G.sel&&!G.sel.moved?reachable(G.sel):[];
+  const reachSet=new Set(reach.map(s=>key(s.x,s.y)));
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const px=BX+x*TILE,py=BY+y*TILE,t=terrainAt(x,y);
+    ctx.fillStyle=(x+y)%2?'#232c4d':'#2a3560';rr(px+2,py+2,TILE-4,TILE-4,9);ctx.fill();
+    if(t==='F'){ctx.font='30px system-ui';ctx.textAlign='center';ctx.fillText('🌲',px+TILE/2,py+42);
+      text('cover −2',px+TILE/2,py+62,10,'#9fe8b1','center');}
+    if(t==='R'){ctx.font='30px system-ui';ctx.textAlign='center';ctx.fillText('🗿',px+TILE/2,py+44);}
+    if(t==='W'){ctx.fillStyle='#1d4e79';rr(px+2,py+2,TILE-4,TILE-4,9);ctx.fill();
+      ctx.font='26px system-ui';ctx.textAlign='center';ctx.fillText('🌊',px+TILE/2,py+44);}
+    if(reachSet.has(key(x,y))){ctx.fillStyle='rgba(77,163,255,.38)';rr(px+5,py+5,TILE-10,TILE-10,8);ctx.fill();
+      ctx.strokeStyle='#4da3ff';ctx.lineWidth=2;rr(px+5,py+5,TILE-10,TILE-10,8);ctx.stroke();}
+    if(G.hover&&G.hover.tx===x&&G.hover.ty===y){ctx.strokeStyle='#ffffff';ctx.lineWidth=2;rr(px+3,py+3,TILE-6,TILE-6,9);ctx.stroke();}
+  }
+  // attack range rings
+  if(G.sel&&!G.sel.acted){
+    const range=G.ability?(G.sel.id==='archer'?4:G.sel.id==='mender'?2:1):G.sel.range;
+    for(const f of alive(G.foes))if(dist(G.sel,f)<=range){
+      ctx.strokeStyle='#ff5252';ctx.lineWidth=3;ctx.setLineDash([6,4]);
+      ctx.beginPath();ctx.arc(BX+f.x*TILE+TILE/2,BY+f.y*TILE+TILE/2,34,0,7);ctx.stroke();ctx.setLineDash([]);
+      text('ATTACK',BX+f.x*TILE+TILE/2,BY+f.y*TILE+8,10,'#ff8a8a','center',true);}
+    ctx.strokeStyle='#ffd166';ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(BX+G.sel.x*TILE+TILE/2,BY+G.sel.y*TILE+TILE/2,33,0,7);ctx.stroke();
+  }
+  alive(G.foes).forEach(drawUnit);alive(G.heroes).forEach(drawUnit);
+  // damage forecast: hovering a foe with a hero selected previews the
+  // ledger maths (shielded angle vs pattern break) before you commit.
+  if(G.sel&&G.hover){
+    const foe=unitAt(G.hover.tx,G.hover.ty);
+    if(foe&&foe.side==='foe'){
+      const dir=dirOf(G.sel,foe),share=dirShare(dir);
+      let label='Forecast: ~'+G.sel.dmg+' dmg '+DIRNAME[dir];
+      if(G.pattern.attacks>=4&&share<=0.15)label='💥 PATTERN BREAK forecast: ~'+Math.round(G.sel.dmg*1.6)+' dmg!';
+      else if(foe.shieldDir===dir)label='🪞 Shielded angle forecast: ~'+Math.round(G.sel.dmg*0.6)+' dmg (−40%)';
+      ctx.fillStyle='rgba(10,12,26,.92)';rr(BX+8,BY+ROWS*TILE-40,470,32,9);ctx.fill();
+      ctx.strokeStyle='#ffd166';ctx.lineWidth=2;rr(BX+8,BY+ROWS*TILE-40,470,32,9);ctx.stroke();
+      text(label,BX+22,BY+ROWS*TILE-19,15,'#ffe9b0','left',true);
+    }
+  }
+  // ability cooldown pips under heroes
+  for(const h of alive(G.heroes)){
+    text(h.cdLeft>0?'✨'+h.cdLeft:'✨',BX+h.x*TILE+TILE-14,BY+h.y*TILE+16,12,
+         h.cdLeft>0?'#8fa0c8':'#7ee08a','center',true);
+  }
+  // floaters
+  const now=Date.now();G.floaters=G.floaters.filter(f=>now-f.t<1600);
+  for(const f of G.floaters){const a=1-(now-f.t)/1600;ctx.globalAlpha=a;
+    text(f.text,BX+f.x*TILE+TILE/2,BY+f.y*TILE+18-(now-f.t)/28,15,f.color,'center',true);ctx.globalAlpha=1;}
+  drawPanel();drawBanner();
+  if(G.over)drawOver();
+  document.getElementById('status').textContent=G.msg;
+  requestAnimationFrame(draw);
+}
+function drawPanel(){
+  const px=740;ctx.fillStyle='rgba(16,20,38,.92)';rr(px,104,512,596,16);ctx.fill();
+  ctx.strokeStyle='#3a4670';ctx.lineWidth=2;rr(px,104,512,596,16);ctx.stroke();
+  text('📖 PATTERN LEDGER — what they learned about YOU',px+18,134,17,'#ffd166','left',true);
+  const p=G.pattern,rows=[
+    ['Attack from WEST',p.dir.W],['Attack from EAST',p.dir.E],
+    ['Attack from NORTH',p.dir.N],['Attack from SOUTH',p.dir.S]];
+  rows.forEach((r,i)=>{const y=158+i*28,share=p.attacks?r[1]/p.attacks:0;
+    text(r[0],px+18,y+13,13,'#dbe6ff');
+    ctx.fillStyle='#232c4d';rr(px+178,y,150,16,6);ctx.fill();
+    ctx.fillStyle=share>=0.4?'#ff6b6b':share<=0.15&&p.attacks>=4?'#57d977':'#4da3ff';
+    if(share>0){rr(px+178,y,Math.max(14,150*share),16,6);ctx.fill();}
+    text(Math.round(share*100)+'%',px+336,y+13,13,'#fff','left',true);
+    if(share>=0.4)text('🪞 SHIELDED',px+382,y+13,12,'#ff8a8a','left',true);
+    if(share<=0.15&&p.attacks>=4)text('💥 BREAK!',px+382,y+13,12,'#7ee08a','left',true);});
+  let y=284;
+  text('Focus-fire streak: '+p.focus+'   ·   Heals: '+p.heals+'   ·   AoE: '+p.aoe+'   ·   Attacks read: '+p.attacks,px+18,y,13,'#aebadd');
+  y+=26;text('⚠ ENEMY ADAPTATIONS',px+18,y,15,'#ff8ac2','left',true);y+=22;
+  for(const a of adaptations()){text(a,px+18,y,13,'#ffe3ef');y+=20;}
+  y+=8;text('⏳ TURN ORDER',px+18,y,15,'#8be9fd','left',true);y+=22;
+  const order=alive(G.heroes).concat(alive(G.foes));
+  order.forEach((u,i)=>{const ox=px+18+i*52;
+    ctx.fillStyle=u.color;ctx.beginPath();ctx.arc(ox+20,y+14,19,0,7);ctx.fill();
+    ctx.font='19px system-ui';ctx.textAlign='center';ctx.fillText(u.icon,ox+20,y+21);
+    text(u.short.slice(0,4),ox+20,y+48,9,u.side==='hero'?'#cfe8ff':'#ffd6ff','center',true);});
+  y+=66;
+  text('🎯 '+(G.sel?G.sel.name+' selected':'Select a hero (click or keys 1–4)'),px+18,y,15,'#ffffff','left',true);y+=22;
+  wrap(G.msg,px+18,y,476,14,'#dbe6ff',18);y+=58;
+  text('📜 BATTLE LOG',px+18,y,14,'#ffd166','left',true);y+=20;
+  for(const l of G.log.slice(0,2)){text('• '+l.slice(0,62),px+18,y,12,'#aebadd');y+=17;}
+  // buttons
+  ctx.fillStyle='#b8324f';rr(756,648,224,48,12);ctx.fill();
+  text('⏭ END TURN (Enter)',868,679,17,'#fff','center',true);
+  ctx.fillStyle=G.ability?'#e0a100':'#2e7d4f';rr(996,648,240,48,12);ctx.fill();
+  text(G.ability?'✨ ABILITY ARMED':'✨ ABILITY (Q)',1116,679,17,'#fff','center',true);
+  text('Click hero → blue tile moves → red-ring foe attacks. Click hero again = wait. R = restart.',28,700,13,'#8fa0c8');
+}
+function wrap(s,x,y,maxw,size,color,lh){
+  ctx.font=size+'px system-ui';const words=s.split(' ');let line='',yy=y;
+  for(const w of words){if(ctx.measureText(line+w).width>maxw){text(line,x,yy,size,color);line='';yy+=lh;}
+    line+=w+' ';}
+  if(line)text(line,x,yy,size,color);
+}
+function drawBanner(){
+  if(!G.banner||Date.now()>G.banner.until)return;
+  ctx.fillStyle='rgba(10,12,26,.82)';rr(150,300,560,104,18);ctx.fill();
+  ctx.strokeStyle='#ffd166';ctx.lineWidth=3;rr(150,300,560,104,18);ctx.stroke();
+  text(G.banner.text,430,348,36,'#ffd166','center',true);
+  wrap(G.banner.sub,205,378,450,15,'#ffffff',19);
+}
+function drawOver(){
+  ctx.fillStyle='rgba(8,10,22,.86)';ctx.fillRect(0,0,W,H);
+  text(G.over==='win'?'🏆 THE MIRROR CRACKS!':'🪞 THEY READ YOU PERFECTLY',W/2,270,46,G.over==='win'?'#ffd166':'#ff8a8a','center',true);
+  text(G.over==='win'?'You broke your own pattern and won both maps.':'Your habits became their weapon. Feint earlier next time.',
+       W/2,316,20,'#dbe6ff','center');
+  const p=G.pattern;
+  text('Score '+G.score+'  ·  Pattern Breaks '+p.breaks+'  ·  Attacks read '+p.attacks+'  ·  Rounds '+G.round,W/2,362,20,'#7ee08a','center',true);
+  text('Click or press Enter to play again',W/2,420,18,'#aebadd','center');
+}
+// ---------- screenshot presets: real states of this same game ----------
+function preset(){
+  newGame(0,null);
+  if(SHOT==='2'||SHOT==='3'||SHOT==='4'){
+    // a believable mid-battle: player kept attacking from the west
+    G.pattern.dir={N:1,S:0,E:0,W:6};G.pattern.attacks=7;G.pattern.focus=3;
+    G.pattern.lastTarget='mirror';G.pattern.opener={warden:3};G.pattern.heals=2;G.pattern.aoe=2;
+    G.round=4;G.score=300;
+    G.heroes[0].x=4;G.heroes[0].y=3;G.heroes[0].hp=26;
+    G.heroes[1].x=3;G.heroes[1].y=1;G.heroes[1].hp=18;
+    G.heroes[2].x=3;G.heroes[2].y=5;G.heroes[2].hp=15;
+    G.heroes[3].x=2;G.heroes[3].y=4;G.heroes[3].hp=21;
+    G.foes[0].x=5;G.foes[0].y=3;G.foes[0].hp=17;
+    G.foes[1].x=6;G.foes[1].y=1;G.foes[1].hp=12;
+    G.foes[2].x=7;G.foes[2].y=5;G.foes[2].hp=16;
+    G.foes[3].x=6;G.foes[3].y=4;G.foes[3].hp=29;
+    G.foes[4].x=5;G.foes[4].y=0;G.foes[4].hp=9;
+    G.sel=G.heroes[1];
+    G.msg='Sella selected — the west is shielded (86%). Attack from the south for a PATTERN BREAK!';
+    log('Mirror Knight raises its shield to the west.');
+    log('Stalkers hunt Bram, your usual opener.');
+    updateShields();
+  }
+  if(SHOT==='3'){
+    G.pattern.breaks=2;G.score=650;G.foes[0].hp=4;G.foes[4].hp=0;
+    G.heroes[1].x=5;G.heroes[1].y=5;G.sel=G.heroes[1];
+    G.banner={text:'💥 PATTERN BREAK!',sub:'You attacked from the south — the angle they never learned. +60% damage.',until:Date.now()+999999};
+    floater(5,3,'-14 PATTERN BREAK +60%','#ffd166');
+    log('PATTERN BREAK! Sella strikes from the south for 14.');
+  }
+  if(SHOT==='4'){
+    const keep=G.pattern;newGame(1,keep);G.round=2;G.score=900;G.pattern.breaks=3;
+    G.heroes[0].x=3;G.heroes[0].y=3;G.heroes[1].x=2;G.heroes[1].y=1;
+    G.heroes[2].x=2;G.heroes[2].y=5;G.heroes[3].x=1;G.heroes[3].y=3;
+    G.foes[0].hp=14;G.foes[2].hp=10;G.sel=G.heroes[0];
+    G.banner={text:'🪞 MAP 2 — THE MIRROR COURT',sub:'They kept your ledger. West is still shielded — invent a new habit.',until:Date.now()+999999};
+    G.msg='Map 2: the ledger carried over. Break the pattern again.';
+    updateShields();
+  }
+  if(SHOT==='1'){
+    G.sel=G.heroes[0];
+    G.banner={text:'🪞 THE ENEMY LEARNS YOU',sub:'Every angle, opener and heal is recorded. Feint a habit — then break it for +60%.',until:Date.now()+999999};
+  }
+}
+preset();
+window.__shotReady=true;
+draw();
+</script>
+</body>
+</html>
